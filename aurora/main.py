@@ -1856,13 +1856,104 @@ class AuroraWindow(QMainWindow):
         self.refresh_all()
 
     # ===== 接内核钩子：把你的 sing-box / Xray 启动逻辑写这里 =====
-    def on_connect(self, node):
-        """TODO: 用 node（name/type/server/port/link/clash）生成内核配置并启动进程，
-        本地监听 self.proxy_port。当前为 UI 版，未启动真实内核。"""
-        self.log(f"[内核钩子] on_connect({node.get('name')}) —— 待接 sing-box/Xray")
+    # ---- sing-box 内核（内置 sing-box.exe，本地 mixed 7890） ----
+    def _singbox_path(self):
+        for base in (getattr(sys, "_MEIPASS", ""), os.path.dirname(os.path.abspath(__file__)),
+                     os.path.dirname(os.path.abspath(sys.executable))):
+            if base:
+                cand = os.path.join(base, "sing-box.exe")
+                if os.path.exists(cand):
+                    return cand
+        return None
 
-    def on_disconnect(self):
-        self.log("[内核钩子] on_disconnect() —— 待接内核停止逻辑")
+    @staticmethod
+    def _outbound(node):
+        c = dict(node.get("clash") or {})
+        t = str(c.get("type") or node.get("type") or "").lower()
+        ob = {"type": t, "tag": "proxy", "server": c.get("server") or node.get("server"),
+              "server_port": int(c.get("port") or node.get("port") or 443)}
+        tls = {"enabled": True, "insecure": bool(c.get("skip-cert-verify")),
+               "server_name": c.get("sni") or c.get("servername") or ob["server"]}
+        if c.get("alpn"):
+            tls["alpn"] = c["alpn"]
+        if t in ("ss", "shadowsocks"):
+            ob.update(type="shadowsocks", method=c.get("cipher", "aes-256-gcm"),
+                      password=c.get("password", ""))
+        elif t == "vmess":
+            ob.update(uuid=c.get("uuid", ""), security=c.get("cipher", "auto"),
+                      alter_id=int(c.get("alterId") or 0))
+            if c.get("tls"):
+                ob["tls"] = tls
+        elif t == "vless":
+            ob.update(uuid=c.get("uuid", ""), flow=c.get("flow", ""))
+            if c.get("tls") or ob["server_port"] == 443:
+                ob["tls"] = tls
+            if c.get("reality-opts"):
+                ob["tls"] = {**tls, "reality": {"enabled": True,
+                    "public_key": c["reality-opts"].get("public-key", ""),
+                    "short_id": c["reality-opts"].get("short-id", "")},
+                    "utls": {"enabled": True, "fingerprint": c.get("client-fingerprint", "chrome")}}
+        elif t == "trojan":
+            ob.update(password=c.get("password", ""), tls=tls)
+        elif t in ("hysteria2", "hy2"):
+            ob.update(type="hysteria2", password=c.get("password") or c.get("auth", ""), tls=tls)
+            if c.get("obfs"):
+                ob["obfs"] = {"type": c["obfs"], "password": c.get("obfs-password", "")}
+        elif t == "hysteria":
+            ob.update(auth_str=c.get("auth-str") or c.get("password", ""), tls=tls)
+        elif t in ("http", "socks5", "socks"):
+            ob["type"] = "http" if t == "http" else "socks"
+            if c.get("username"):
+                ob.update(username=c["username"], password=c.get("password", ""))
+            if c.get("tls"):
+                ob["tls"] = tls
+        else:
+            return None
+        net = str(c.get("network") or "").lower()
+        if net == "ws":
+            ws = c.get("ws-opts") or {}
+            ob["transport"] = {"type": "ws", "path": ws.get("path", "/"),
+                               "headers": ws.get("headers") or {}}
+        elif net == "grpc":
+            ob["transport"] = {"type": "grpc",
+                               "service_name": (c.get("grpc-opts") or {}).get("grpc-service-name", "")}
+        return ob
+
+    def on_connect(self, node):
+        import subprocess, tempfile
+        self.on_disconnect(quiet=True)
+        exe = self._singbox_path()
+        ob = self._outbound(node)
+        if not exe:
+            self.log("[内核] 没找到 sing-box.exe，无法真正连接")
+            return
+        if not ob:
+            self.log(f"[内核] 不支持的协议：{node.get('type')}，换个节点试试")
+            return
+        cfg = {"log": {"level": "warn"},
+               "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1",
+                             "listen_port": self.proxy_port}],
+               "outbounds": [ob, {"type": "direct", "tag": "direct"}],
+               "route": {"final": "proxy"}}
+        cfg_path = os.path.join(tempfile.gettempdir(), "aurora-singbox.json")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            self._kernel = subprocess.Popen([exe, "run", "-c", cfg_path],
+                                            stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL, creationflags=flags)
+            self.log(f"[内核] sing-box 已启动：{node.get('name')} → 127.0.0.1:{self.proxy_port}")
+        except Exception as e:
+            self.log(f"[内核] 启动失败：{e}")
+
+    def on_disconnect(self, quiet=False):
+        proc = getattr(self, "_kernel", None)
+        if proc and proc.poll() is None:
+            proc.terminate()
+            if not quiet:
+                self.log("[内核] sing-box 已停止")
+        self._kernel = None
 
     def toggle_system_proxy(self):
         """Windows：写注册表开关系统代理（真实生效）；非 Windows 只提示。"""

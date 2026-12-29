@@ -58,10 +58,31 @@ SOURCES: list[tuple[str, str, str]] = [
     ("Telegram @freenodedaily", "telegram", "https://t.me/s/freenodedaily"),
 ]
 
+def _mirrors(url: str) -> list[str]:
+    """国内直连兜底：raw.githubusercontent 常被墙，依次试 jsDelivr / gh 代理镜像。"""
+    out = [url]
+    m = re.match(r"https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/(.+)", url)
+    if m:
+        u, repo, branch, path = m.groups()
+        out += [
+            f"https://cdn.jsdelivr.net/gh/{u}/{repo}@{branch}/{path}",
+            f"https://gh-proxy.com/{url}",
+            f"https://ghfast.top/{url}",
+            f"https://mirror.ghproxy.com/{url}",
+        ]
+    return out
+
 def _get(url: str, timeout: float = 20) -> str:
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", "ignore")
+    last = None
+    for u in _mirrors(url):
+        try:
+            req = urllib.request.Request(u, headers=UA)
+            with urllib.request.urlopen(req, timeout=min(timeout, 12)) as r:
+                return r.read().decode("utf-8", "ignore")
+        except Exception as e:
+            last = e
+            continue
+    raise last
 
 # ---------- 远程源配置（换源不用换压缩包） ----------
 # 把 sources.json 放到一个公开地址（GitHub 仓库 raw / jsDelivr 镜像等），
