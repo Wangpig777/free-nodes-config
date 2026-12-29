@@ -123,6 +123,7 @@ class AuroraBackground(QWidget):
     """背景层：纯黑（默认）/ 主题配色渐变 / 应用壁纸（蒙版+模糊），参考 SkillManager。"""
     _pixmap = None
     _pixmap_path = None
+    _scaled_cache = {}  # (path,w,h,blur) -> 已缩放壁纸，避免每帧重缩放
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -154,10 +155,14 @@ class AuroraBackground(QWidget):
                 AuroraBackground._pixmap_path = wp
             pix = AuroraBackground._pixmap
             if pix and not pix.isNull():
-                scaled = pix.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-                if APPEARANCE["blur"]:
-                    small = scaled.scaled(max(2,w//24), max(2,h//24), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-                    scaled = small.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                key = (wp, w, h, bool(APPEARANCE["blur"]))
+                scaled = AuroraBackground._scaled_cache.get(key)
+                if scaled is None:
+                    scaled = pix.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+                    if APPEARANCE["blur"]:
+                        small = scaled.scaled(max(2,w//24), max(2,h//24), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                        scaled = small.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                    AuroraBackground._scaled_cache = {key: scaled}
                 p.drawPixmap((w-scaled.width())//2, (h-scaled.height())//2, scaled)
                 veil = QColor("#eceff6" if LIGHT_MODE else "#000000")
                 veil.setAlpha(int(APPEARANCE["veil"] * 255))
@@ -189,9 +194,13 @@ class ConnectOrb(QWidget):
         self.phase = (self.phase + 0.09) % (math.pi * 2)
         target = self._target()
         if abs(self.level - target) > 0.002:
-            # 涨潮/退潮：先快后慢的液面升降
-            self.level += (target - self.level) * 0.07
-        self.update()
+            # 涨潮/退潮：先快后慢，到位吸附（修百分比卡在 85% 的 bug）
+            self.level += (target - self.level) * 0.09
+            if abs(self.level - target) <= 0.01:
+                self.level = target
+            self.update()
+        elif self.connected:
+            self.update()  # 已连接保持波浪呼吸
 
     def mousePressEvent(self, _):
         self.clicked.emit()
@@ -271,7 +280,7 @@ class ConnectOrb(QWidget):
         p.setPen(Qt.NoPen); p.setBrush(QBrush(spec))
         p.drawEllipse(QPointF(cx - 24, cy - 34), 30, 18)
         # 中央：涨潮中显示百分比，稳定后电源符号
-        moving = abs(self.level - self._target()) > 0.03
+        moving = abs(self.level - self._target()) > 0.012
         if moving:
             pct = int(round(max(0.0, min(1.0, (self.level - 0.10) / 0.87)) * 100))
             p.setFont(make_font(21, 600))
@@ -597,12 +606,16 @@ class LatencyGauge(QWidget):
     def start_pulse(self):
         self.testing = True
         self.pulse = 0.0
+        if not self._timer.isActive():
+            self._timer.start(16)
 
     def stop_pulse(self):
         self.testing = False
 
     def set_ms(self, ms):
         self.ms = ms
+        if not self._timer.isActive():
+            self._timer.start(16)
         self.update()
 
     def _quality(self):
@@ -625,6 +638,8 @@ class LatencyGauge(QWidget):
             changed = True
         if changed:
             self.update()
+        elif self._timer.isActive():
+            self._timer.stop()  # 静止停表，无感省电
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -701,7 +716,7 @@ class FluidGlassCard(QFrame):
         v = QVBoxLayout(self); v.setContentsMargins(18, 14, 18, 14); v.setSpacing(6)
         v.addWidget(self.title_label); v.addWidget(self.value_label)
         self.timer = QTimer(self); self.timer.timeout.connect(self._tick)
-        self.timer.start(33)
+        self.timer.start(50)
         self.apply_opacity()
 
     def apply_opacity(self):
@@ -710,7 +725,7 @@ class FluidGlassCard(QFrame):
         self.setGraphicsEffect(eff)
 
     def _tick(self):
-        self.phase += 0.033 * 1.99
+        self.phase += 0.05 * 1.99
         self.pointer += (self.pointer_target - self.pointer) * 0.06
         self.update()
 
@@ -947,9 +962,10 @@ class LiquidPill(QPushButton):
         self.timer.start(33)
 
     def _tick(self):
-        self.phase += 0.045
-        self.hover += (self.hover_target - self.hover) * 0.18
-        self.update()
+        if self.hover_target > 0 or self.hover > 0.02:
+            self.phase += 0.045
+            self.hover += (self.hover_target - self.hover) * 0.18
+            self.update()
 
     def enterEvent(self, e):
         self.hover_target = 1.0; super().enterEvent(e)
@@ -1026,7 +1042,7 @@ class NodeCard(QFrame):
         NodeCard._seq += 1
         self.phase = NodeCard._seq * 0.9
         self.timer = QTimer(self); self.timer.timeout.connect(self._tick)
-        self.timer.start(33)
+        self.timer.start(40)
         # 入场淡入
         eff = QGraphicsOpacityEffect(self); eff.setOpacity(0.0)
         self.setGraphicsEffect(eff)
@@ -1080,10 +1096,11 @@ class NodeCard(QFrame):
             10, TEAL if selected else MUTED))
 
     def _tick(self):
-        self.phase += 0.05
-        self.hover += (self.hover_target - self.hover) * 0.16
-        self.dots.update()
-        self.update()
+        if self.hover_target > 0 or self.hover > 0.02:
+            self.phase += 0.05
+            self.hover += (self.hover_target - self.hover) * 0.16
+            self.dots.update()
+            self.update()
 
     def _paint_dots(self, _e):
         w = self.dots
@@ -1238,6 +1255,7 @@ class AuroraWindow(QMainWindow):
         lay.setContentsMargins(12, 20, 12, 16)
         lay.setSpacing(4)
         logo_row = QHBoxLayout(); logo_row.setSpacing(8)
+        logo_row.setContentsMargins(14, 0, 0, 0)
         logo = QLabel("◉")
         logo.setFont(make_font(20, 600))
         logo.setStyleSheet(f"color:{TEAL};background:transparent;")
@@ -1245,7 +1263,9 @@ class AuroraWindow(QMainWindow):
         logo_row.addWidget(label("极光代理", 14, TEXT, bold=True))
         logo_row.addStretch(1)
         lay.addLayout(logo_row)
-        lay.addWidget(label("AURORA", 9, MUTED, bold=True))
+        aurora_sub = label("AURORA", 9, MUTED, bold=True)
+        aurora_sub.setContentsMargins(14, 0, 0, 0)
+        lay.addWidget(aurora_sub)
         lay.addSpacing(18)
         self.nav_btns = []
         for i, (icon, text) in enumerate([("⌂", "首页"), ("⬢", "节点"), ("☁", "订阅"), ("☰", "日志"), ("⚙", "设置")]):
@@ -1257,6 +1277,7 @@ class AuroraWindow(QMainWindow):
         lay.addStretch(1)
         self.nav_status = label("● 未连接", 10, MUTED)
         self.nav_status.setAlignment(Qt.AlignLeft)
+        self.nav_status.setContentsMargins(14, 0, 0, 0)
         lay.addWidget(self.nav_status)
         self._paint_nav(0)
         return nav
